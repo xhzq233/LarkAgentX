@@ -1,10 +1,51 @@
 import json
+import re
 from datetime import datetime
 from sqlalchemy import and_, create_engine, desc, exists, func, or_
 from sqlalchemy.orm import aliased, sessionmaker
 from .. import accounts
 from ..config import load_config
 from .models import AgentSent, AgentSession, Base, Chat, Message, PendingMessage, Task
+
+
+_RE_IMAGE_KEYS = re.compile(r'"_image_keys"\s*:\s*\[([^\]]*)\]')
+_RE_IMAGE_KEY_FALLBACK = re.compile(r'"imageKey"\s*:\s*"([^"]+)"')
+
+
+def extract_stored_image_keys(msg_type: int, content_data_raw: str) -> list[str]:
+    """从入库的 content_data 字符串（含截断 JSON 容错）提取图片 key 列表。"""
+    if not content_data_raw:
+        return []
+    if isinstance(content_data_raw, dict):
+        d = content_data_raw
+    else:
+        raw = str(content_data_raw)
+        try:
+            d = json.loads(raw)
+        except Exception:
+            m = _RE_IMAGE_KEYS.search(raw)
+            if m:
+                return [k for k in re.findall(r'"([^"]+)"', m.group(1)) if k]
+            if int(msg_type or 0) == 5:
+                m2 = _RE_IMAGE_KEY_FALLBACK.search(raw)
+                if m2:
+                    return [m2.group(1)]
+            return []
+    if not isinstance(d, dict):
+        return []
+    if isinstance(d.get('_image_keys'), list):
+        return [str(k) for k in d['_image_keys'] if k]
+    mt = int(msg_type or 0)
+    if mt == 2 and isinstance(d.get('_images'), list):
+        return [str(it['key']) for it in d['_images'] if isinstance(it, dict) and it.get('key')]
+    if mt == 5:
+        v2 = d.get('imageV2') or {}
+        k = v2.get('imageKey') or ''
+        if not k:
+            img = d.get('image') or {}
+            k = (img.get('origin') or {}).get('key') or img.get('imageKey') or img.get('key') or ''
+        return [str(k)] if k else []
+    return []
 
 
 def _json_default(o):
@@ -41,14 +82,102 @@ class Storage:
     def close(self):
         self.engine.dispose()
 
-    def save_sent(self, msg_id: str, chat_id: str, text: str, user_id: str, root_id: str=None, msg_type: int=4, msg_type_name: str='TEXT') -> bool:
+    def save_sent(self, msg_id: str, chat_id: str, text: str, user_id: str, root_id: str=None, msg_type: int=4, msg_type_name: str='TEXT', content_data=None) -> bool:
         """发送成功后用服务端 id 落库,监听收到回显时会补全这条而不是再插一条。"""
-        return self.save_message({'msg_id': msg_id, 'chat_id': chat_id, 'chat_type': 0, 'scope': 'topic' if root_id else 'chat', 'anchor': root_id or '', 'from_id': user_id, 'msg_type': msg_type, 'msg_type_name': msg_type_name, 'content': text, 'create_time': int(datetime.now().timestamp())}, sender_name='我', direction='out')
+        msg = {'msg_id': msg_id, 'chat_id': chat_id, 'chat_type': 0, 'scope': 'topic' if root_id else 'chat', 'anchor': root_id or '', 'from_id': user_id, 'msg_type': msg_type, 'msg_type_name': msg_type_name, 'content': text, 'create_time': int(datetime.now().timestamp())}
+        if content_data is not None:
+            msg['content_data'] = content_data
+        return self.save_message(msg, sender_name='我', direction='out')
+
+    def has_owner_reply_after(self, chat_id: str, msg_ids=(), *, anchor: str = '',
+                              max_position: int = 0, max_create_time: int = 0,
+                              ignore_prefixes: tuple = ('⏳ Personal 飞书助手', '⚠️ Personal 飞书助手', '❌ Personal 飞书助手')) -> bool:
+        """检查本地缓存中本账号是否已在目标会话/话题中回复过该批消息。"""
+        id_set = {str(m) for m in (msg_ids or ()) if m}
+        anc = str(anchor or '')
+        max_pos = int(max_position or 0)
+        max_ts = int(max_create_time or 0)
+        s = self.Session()
+        try:
+            rows = (
+                s.query(Message)
+                .filter(Message.chat_id == str(chat_id), Message.direction == 'out')
+                .order_by(desc(Message.position), desc(Message.create_time), desc(Message.id))
+                .limit(50)
+                .all()
+            )
+            for row in rows:
+                mid = str(row.msg_id or '')
+                if mid and mid in id_set:
+                    continue
+                content = (row.content or '').strip()
+                if ignore_prefixes and content.startswith(ignore_prefixes):
+                    continue
+                r_anc = str(row.anchor or '')
+                r_root = str(row.root_id or '')
+                r_parent = str(row.parent_id or '')
+                direct_reply = bool(id_set and (r_root in id_set or r_parent in id_set or r_anc in id_set))
+                if anc:
+                    if r_anc != anc and not direct_reply:
+                        continue
+                else:
+                    if r_anc and not direct_reply:
+                        continue
+                if direct_reply:
+                    return True
+                r_pos = int(row.position or 0)
+                r_ts = int(row.create_time or 0)
+                if max_pos > 0 and r_pos > 0:
+                    if r_pos > max_pos:
+                        return True
+                    continue
+                if max_ts > 0 and r_ts > 0:
+                    if r_pos == 0 and r_ts >= max_ts:
+                        return True
+                    if r_ts > max_ts:
+                        return True
+            return False
+        finally:
+            s.close()
 
     def message_exists(self, msg_id: str, chat_id: str) -> bool:
         s = self.Session()
         try:
             return s.query(Message.id).filter_by(msg_id=str(msg_id), chat_id=str(chat_id)).first() is not None
+        finally:
+            s.close()
+
+    def get_message_by_id(self, msg_id: str, chat_id: str = ''):
+        mid = str(msg_id or '').strip()
+        if not mid:
+            return None
+        s = self.Session()
+        try:
+            row = None
+            if chat_id:
+                row = s.query(Message).filter_by(msg_id=mid, chat_id=str(chat_id)).first()
+            if row is None:
+                row = s.query(Message).filter_by(msg_id=mid).first()
+            if row is None:
+                return None
+            return {
+                'msg_id': row.msg_id,
+                'chat_id': row.chat_id,
+                'chat_name': row.chat_name or '',
+                'chat_type': row.chat_type or 0,
+                'sender_id': row.sender_id or '',
+                'sender_name': row.sender_name or '',
+                'direction': row.direction or 'in',
+                'anchor': row.anchor or '',
+                'root_id': row.root_id or '',
+                'parent_id': row.parent_id or '',
+                'msg_type': row.msg_type or 0,
+                'msg_type_name': row.msg_type_name or '',
+                'content': row.content or '',
+                'image_keys': extract_stored_image_keys(row.msg_type or 0, row.content_data or ''),
+                'create_time': row.create_time or 0,
+                'position': row.position or 0,
+            }
         finally:
             s.close()
 
@@ -67,6 +196,19 @@ class Storage:
             if row:
                 # lark send 先落的记录没有 position;WS 回显到达时用回显补全,并视作首次入库
                 if row.position or not fields['position']:
+                    updated = False
+                    if (row.position and fields['position']
+                            and '"_image_keys"' in (fields['content_data'] or '')
+                            and '"_image_keys"' not in (row.content_data or '')):
+                        row.content_data = fields['content_data']
+                        if fields['content']:
+                            row.content = fields['content']
+                        updated = True
+                    if fields['sender_name'] and not row.sender_name:
+                        row.sender_name = fields['sender_name']
+                        updated = True
+                    if updated:
+                        s.commit()
                     return False
                 for k, v in fields.items():
                     setattr(row, k, v)
@@ -424,3 +566,4 @@ class Storage:
             return rows
         finally:
             s.close()
+

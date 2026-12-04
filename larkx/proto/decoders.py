@@ -60,24 +60,57 @@ def _lark_all():
     return gateway._lark_all()
 
 
-def extract_rich_text(rich_text_dict):
-    """把 richText 元素树展开成纯文本摘要。
+def _decode_image_property(prop):
+    """解析 RichTextElement.ImageProperty，提取 {key, width, height, alt}。"""
+    if not prop or not isinstance(prop, (bytes, bytearray)):
+        return None
+    try:
+        ip = _lark_all().entities.RichTextElement.ImageProperty.FromString(bytes(prop))
+        key = ip.token or (ip.image.imageKey if ip.HasField('image') else '') or ip.originKey or ''
+        if not key:
+            return None
+        width = height = 0
+        if ip.HasField('image'):
+            for img in ip.image.images:
+                if int(img.type) == 1:
+                    width = int(img.attribute.width or 0)
+                    height = int(img.attribute.height or 0)
+                    break
+        if not width:
+            width = int(ip.originWidth or ip.width or 0)
+        if not height:
+            height = int(ip.originHeight or ip.height or 0)
+        return {
+            'key': str(key),
+            'width': int(width or 0),
+            'height': int(height or 0),
+            'alt': str(ip.alt or ''),
+        }
+    except Exception:
+        return None
 
-    富文本有两种布局: 老的扁平式(叶子直接挂在 elementIds 下)和树形(DOCS(22) 下挂段落 P、列表 UL/OL/LI、
-    引用、代码块等块级元素,文字在叶子里),都按 childIds 递归。块级元素之间补换行,列表项补「- 」或「n. 」,
-    代码块取代码内容,链接取地址(自定义文字的链接写成「文字(地址)」)。解码失败的元素用占位符。
-    """
+
+def extract_rich_text_with_images(rich_text_dict) -> tuple[str, list[dict]]:
+    """把 richText 元素树展开成 (纯文本摘要, 文档顺序图片列表)。"""
     TAG_PLACEHOLDERS = {2: '[图片]', 10: '[表情]', 18: '[视频]', 22: '[文档]'}
     TEXT_TAGS = (1, 7, 8, 9, 17, 23, 24, 25, 44, 45, 46)
-    BLOCK_TAGS = (3, 26, 27, 28, 29, 31, 37, 23, 24, 25, 44, 45, 46)
-    AT, LINK, OL, LI, CODE, CODE_V2, PARA = 5, 6, 27, 28, 31, 37, 3
+    IMG, PARA, FIGURE = 2, 3, 4
+    BLOCK_TAGS = (PARA, FIGURE, 26, 27, 28, 29, 31, 37, 23, 24, 25, 44, 45, 46)
+    AT, LINK, OL, LI, CODE, CODE_V2 = 5, 6, 27, 28, 31, 37
     text = ''
+    images = []
     try:
         E = _lark_all().entities.RichTextElement
         dictionary = rich_text_dict['elements']['dictionary']
 
         def leaf(tag, prop):
             nonlocal text
+            if tag == IMG:
+                info = _decode_image_property(prop)
+                if info and info.get('key'):
+                    images.append(info)
+                text += '[图片]'
+                return
             if not prop:
                 return
             try:
@@ -116,6 +149,10 @@ def extract_rich_text(rich_text_dict):
             if tag == LI:
                 text += f'{index + 1}. ' if ordered else '- '
             if children:
+                if tag == IMG:
+                    info = _decode_image_property(v.get('property'))
+                    if info and info.get('key'):
+                        images.append(info)
                 if tag in BLOCK_TAGS and tag != LI and text and not text.endswith('\n'):
                     text += '\n'
                 for i, child in enumerate(children):
@@ -135,7 +172,12 @@ def extract_rich_text(rich_text_dict):
             walk(root)
     except Exception:
         pass
-    return text.strip()
+    return (text.strip(), images)
+
+
+def extract_rich_text(rich_text_dict):
+    """把 richText 元素树展开成纯文本摘要。"""
+    return extract_rich_text_with_images(rich_text_dict)[0]
 
 
 def decode_message_content(message_type, content_bytes):
@@ -151,7 +193,10 @@ def decode_message_content(message_type, content_bytes):
             pc.ParseFromString(content_bytes)
             d = protobuf_to_dict(pc)
             title = d.get('title', '')
-            text = extract_rich_text(d.get('richText', {})) or d.get('text', '')
+            text, images = extract_rich_text_with_images(d.get('richText', {}))
+            text = text or d.get('text', '')
+            image_keys = [img['key'] for img in images if img.get('key')]
+            d = {'_image_keys': image_keys, '_images': images, **d}
             return (f'[富文本] {title}\n{text}'.strip(), d)
         if message_type == 5:
             ic = P.ImageContent()
@@ -167,10 +212,25 @@ def decode_message_content(message_type, content_bytes):
                         width, height = (size.get('width', '?'), size.get('height', '?'))
                         break
                 has_crypto = 'crypto' in v2
+                w_int = int(width) if isinstance(width, int) or (isinstance(width, str) and width.isdigit()) else 0
+                h_int = int(height) if isinstance(height, int) or (isinstance(height, str) and height.isdigit()) else 0
+                d = {
+                    '_image_keys': [key] if key else [],
+                    '_images': [{'key': key, 'width': w_int, 'height': h_int}] if key else [],
+                    **d,
+                }
                 return (f"[图片] imageKey={key} ({width}x{height}){(' 已加密' if has_crypto else '')}", d)
             img = (d.get('image') or {}).get('origin') or {}
             key = img.get('key') or (d.get('image') or {}).get('key') or (d.get('image') or {}).get('imageKey', '')
-            return (f"[图片] imageKey={key} ({img.get('width', '?')}x{img.get('height', '?')})", d)
+            width, height = img.get('width', '?'), img.get('height', '?')
+            w_int = int(width) if isinstance(width, int) or (isinstance(width, str) and width.isdigit()) else 0
+            h_int = int(height) if isinstance(height, int) or (isinstance(height, str) and height.isdigit()) else 0
+            d = {
+                '_image_keys': [key] if key else [],
+                '_images': [{'key': key, 'width': w_int, 'height': h_int}] if key else [],
+                **d,
+            }
+            return (f"[图片] imageKey={key} ({width}x{height})", d)
         if message_type == 3:
             fc = P.FileContent()
             fc.ParseFromString(content_bytes)
@@ -337,11 +397,17 @@ def message_dict(v: dict, at_me: bool = False, thread_chat: bool = False, chat_i
     summary, data = decode_message_content(message_type, v.get('content', b''))
     root_id = v.get('rootId') or ''
     scope, anchor = resolve_scope(v.get('id'), message_type, chat_type, root_id, v.get('threadId') or '', thread_chat)
+    image_keys = [str(k) for k in ((data or {}).get('_image_keys') or ()) if k]
+    if not image_keys and message_type == 5 and isinstance(data, dict):
+        from .. import media
+        k = media.extract_resource_key(5, data)
+        if k:
+            image_keys = [k]
     return {'msg_id': v.get('id'), 'msg_type': message_type, 'msg_type_name': MSG_TYPE_NAMES.get(message_type, str(message_type)),
             'from_id': v.get('fromId'), 'chat_id': v.get('chatId') or v.get('channelId') or str(chat_id), 'chat_type': chat_type,
             'chat_type_name': CHAT_TYPE_NAMES.get(chat_type, str(chat_type)), 'scope': scope, 'anchor': anchor, 'at_me': at_me,
             'root_id': root_id, 'parent_id': v.get('parentId') or '', 'cid': v.get('cid') or '', 'position': v.get('position'),
-            'create_time': v.get('createTime'), 'content': summary, 'content_data': data}
+            'create_time': v.get('createTime'), 'content': summary, 'content_data': data, 'image_keys': image_keys}
 
 
 def batch_copy_messages(payload: bytes) -> tuple:
@@ -353,3 +419,66 @@ def batch_copy_messages(payload: bytes) -> tuple:
     if last is None or (ids and last.id not in ids):
         return ids, []
     return ids or [last.id], [message_dict(protobuf_to_dict(last))]
+
+
+def push_reactions(payload: bytes) -> list:
+    """表情回应推送(reactions.PushReactions, cmd 27): 返回表情变更事件列表。"""
+    if not payload:
+        return []
+    pr = _lark_all().reactions.PushReactions.FromString(payload)
+    d = protobuf_to_dict(pr)
+    extra_map = d.get('reactionExtraInfos') or {}
+    mr_map = {}
+    mr_reactions = {}
+    for mr in (d.get('messageReactions') or ()):
+        mid = str(mr.get('messageId') or '')
+        if not mid:
+            continue
+        active_uids = set()
+        r_list = []
+        for r in (mr.get('reactions') or ()):
+            uids_set = set()
+            for u in list(r.get('userIds') or ()) + list(r.get('chatterIds') or ()):
+                su = str(u)
+                if su:
+                    active_uids.add(su)
+                    uids_set.add(su)
+            r_type = str(r.get('type') or '')
+            cnt = int(r.get('count') or 0)
+            sorted_uids = sorted(uids_set)
+            if r_type and (cnt > 0 or sorted_uids):
+                r_list.append({
+                    'emoji_type': r_type,
+                    'count': max(cnt, len(sorted_uids)),
+                    'user_ids': sorted_uids,
+                })
+        mr_map[mid] = sorted(active_uids)
+        mr_reactions[mid] = r_list
+
+    out = []
+    seen = set()
+    for mid, info in extra_map.items():
+        smid = str(mid or '')
+        if not smid or not isinstance(info, dict):
+            continue
+        seen.add(smid)
+        out.append({
+            'msg_id': smid,
+            'user_id': str(info.get('reactionChatterId') or ''),
+            'reaction_type': str(info.get('type') or ''),
+            'is_cancelled': bool(info.get('isCancelled')),
+            'active_user_ids': list(mr_map.get(smid) or ()),
+            'reactions': list(mr_reactions.get(smid) or ()),
+        })
+    for smid, active_uids in mr_map.items():
+        if smid in seen:
+            continue
+        out.append({
+            'msg_id': smid,
+            'user_id': '',
+            'reaction_type': '',
+            'is_cancelled': False,
+            'active_user_ids': list(active_uids),
+            'reactions': list(mr_reactions.get(smid) or ()),
+        })
+    return out

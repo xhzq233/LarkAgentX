@@ -1,3 +1,4 @@
+import io
 import mimetypes
 import os
 import re
@@ -53,6 +54,55 @@ def download(auth: LarkAuth, url: str, out_path: str=None, max_bytes: int=200 * 
         return (out_path, content_type, n)
 
 
+MAX_GATEWAY_IMAGE_BYTES = 20 * 1024 * 1024
+_SAFE_ID = re.compile(r'^[A-Za-z0-9_\-]{1,64}$')
+
+
+def sniff_image_format(data: bytes, content_type: str = '') -> tuple[str, str]:
+    """按魔数识别受支持的栅格图片格式，返回 (ext, mime)。不接受 SVG/HTML/纯文本。"""
+    if not data or not isinstance(data, (bytes, bytearray)):
+        return ('', '')
+    b = bytes(data)
+    if b.startswith(b'\xff\xd8\xff'):
+        return ('.jpg', 'image/jpeg')
+    if b.startswith(b'\x89PNG\r\n\x1a\n'):
+        return ('.png', 'image/png')
+    if len(b) >= 12 and b[:4] == b'RIFF' and b[8:12] == b'WEBP':
+        return ('.webp', 'image/webp')
+    if b.startswith((b'GIF87a', b'GIF89a')):
+        return ('.gif', 'image/gif')
+    return ('', '')
+
+
+def detect_image_dimensions(data: bytes) -> tuple[int, int]:
+    """通过 Pillow 读取图片宽高，失败时回退 (0, 0)。"""
+    if not data:
+        return (0, 0)
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+            return (int(w or 0), int(h or 0))
+    except Exception:
+        return (0, 0)
+
+
+def extract_image_keys(msg_type: int, content_data: dict) -> list[str]:
+    if not content_data or not isinstance(content_data, dict):
+        return []
+    if isinstance(content_data.get('_image_keys'), list):
+        return [str(k) for k in content_data['_image_keys'] if k]
+    if msg_type == 5:
+        k = extract_resource_key(5, content_data)
+        return [k] if k else []
+    if msg_type == 2:
+        imgs = content_data.get('_images')
+        if isinstance(imgs, list):
+            return [str(it['key']) for it in imgs if isinstance(it, dict) and it.get('key')]
+        return []
+    return []
+
+
 def download_message_resource(auth: LarkAuth, msg: dict, out_path: str=None):
     key = extract_resource_key(msg.get('msg_type', 0), msg.get('content_data') or {})
     if not key:
@@ -69,6 +119,23 @@ def download_message_resource(auth: LarkAuth, msg: dict, out_path: str=None):
 UPLOAD_PART_SIZE = 4 * 1024 * 1024
 MAX_UPLOAD = 100 * 1024 * 1024
 _KEY = re.compile(r'[\w\-.]{1,200}')
+
+
+def download_image_by_key(auth: LarkAuth, msg_id: str, key: str, chat_id: str,
+                          max_bytes: int = MAX_GATEWAY_IMAGE_BYTES) -> tuple[bytes, str]:
+    """严格只读：按 msg_id + key + chat_id 下载图片原始字节与 content-type。"""
+    mid = str(msg_id or '').strip()
+    cid = str(chat_id or '').strip()
+    k = str(key or '').strip()
+    if not _SAFE_ID.fullmatch(mid):
+        raise ValueError('非法的 msg_id')
+    if not _SAFE_ID.fullmatch(cid):
+        raise ValueError('非法的 chat_id')
+    if not _KEY.fullmatch(k) or '..' in k or k in ('.', '..'):
+        raise ValueError('非法的图片 key')
+    url = message_resource_url(mid, k, cid, host=auth.region.file_host)
+    data, content_type = download(auth, url, out_path=None, max_bytes=max_bytes)
+    return (data, content_type)
 
 
 class UploadError(Exception):
@@ -92,6 +159,36 @@ def _post(auth: LarkAuth, path: str, what: str, content_type: str = '', **kwargs
     if r.status_code != 200:
         raise UploadError(f'{what}失败: HTTP {r.status_code}')
     return r.content
+
+
+def upload_image_bytes(auth: LarkAuth, data: bytes, filename: str = 'image.png', mime: str = '') -> dict:
+    """校验魔数与大小后上传图片字节，返回 {image_key, width, height, size, mime}。"""
+    if not data or not isinstance(data, (bytes, bytearray)):
+        raise UploadError('图片内容不能为空')
+    raw = bytes(data)
+    if len(raw) > MAX_GATEWAY_IMAGE_BYTES:
+        raise UploadError('图片太大(上限 20MB)')
+    ext, real_mime = sniff_image_format(raw, mime)
+    if not real_mime:
+        raise UploadError('仅支持上传 PNG/JPEG/WebP/GIF 图片')
+    width, height = detect_image_dimensions(raw)
+    base = os.path.basename((filename or '').strip().replace('\\', '/'))
+    if base in ('', '.', '..'):
+        base = f'image{ext}'
+    elif not Path(base).suffix:
+        base = base + ext
+    resp = _pan().PutFileResponse.FromString(
+        _post(auth, '/api/image', '上传图片', files={'image': (base, raw, real_mime)})
+    )
+    if not _KEY.fullmatch(resp.key or ''):
+        raise UploadError('上传图片失败: 响应里没有图片 key')
+    return {
+        'image_key': resp.key,
+        'width': int(width),
+        'height': int(height),
+        'size': len(raw),
+        'mime': real_mime,
+    }
 
 
 def upload_image(auth: LarkAuth, path: str) -> str:

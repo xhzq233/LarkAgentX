@@ -10,6 +10,7 @@ from .proto import builders, compose, decoders, proto_pb2 as P
 from .proto.ids import generate_access_key, generate_long_request_id, generate_request_id
 
 CMD_PUSH_MESSAGES = 6    # 新消息推送
+CMD_PUSH_REACTIONS = 27  # 表情回应推送
 CMD_BATCH_COPY = 134     # 逐条转发:只推来消息 id 和最后一条
 CMD_PUSH_SID = 6000      # 只推来 sid,完整内容要按 sid 再拉
 
@@ -27,6 +28,7 @@ class LarkClient:
         self._thread_chats = {}
         self._self_chats = {}
         self._bots = {}
+        self._chatter_names = {}
         self._bad_frames = 0
         self._bad_frame_warned = 0.0
 
@@ -107,7 +109,7 @@ class LarkClient:
         elif not self.loop.is_closed():
             self.loop.close()
 
-    async def connect_websocket(self, on_message, on_connected=None):
+    async def connect_websocket(self, on_message, on_connected=None, on_reaction=None):
         self._ensure_loop()
         url = self.build_ws_url()
         async with websockets.connect(url) as ws:
@@ -128,9 +130,13 @@ class LarkClient:
                             for msg in decoders.push_messages(packet.get('payload') or b''):
                                 if msg.get('from_id'):
                                     asyncio.run_coroutine_threadsafe(self._dispatch(msg, on_message), self.loop)
+                        elif cmd == CMD_PUSH_REACTIONS and on_reaction:
+                            for rev in decoders.push_reactions(packet.get('payload') or b''):
+                                if rev.get('msg_id'):
+                                    asyncio.run_coroutine_threadsafe(self._dispatch_reaction(rev, on_reaction), self.loop)
                         elif cmd == CMD_PUSH_SID:
                             # 服务端只推来 sid(机器人卡片等很多消息这样推),要按 sid 再拉一次
-                            asyncio.run_coroutine_threadsafe(self._pull_sids(decoders.push_sids(raw), on_message), self.loop)
+                            asyncio.run_coroutine_threadsafe(self._pull_sids(decoders.push_sids(raw), on_message, on_reaction=on_reaction), self.loop)
                         elif cmd == CMD_BATCH_COPY:
                             # 有人一次逐条转发几条消息
                             asyncio.run_coroutine_threadsafe(self._batch_copy(packet.get('payload') or b'', on_message), self.loop)
@@ -147,18 +153,23 @@ class LarkClient:
             self.log.warning(f'有 {self._bad_frames} 个 WS 帧解析失败,已跳过。最近一次: {error!r}')
             self._bad_frame_warned, self._bad_frames = now, 0
 
-    async def _pull_sids(self, sids, on_message):
+    async def _pull_sids(self, sids, on_message, on_reaction=None):
         if not sids:
             return
         try:
             resp = await asyncio.to_thread(self.api, 'improto.PullPacketsBySidsRequest', {'sids': sids})
-            msgs = [m for p in ((resp or {}).get('packets') or {}).values() if int(p.get('cmd') or 0) == CMD_PUSH_MESSAGES
+            pkts = list(((resp or {}).get('packets') or {}).values())
+            msgs = [m for p in pkts if int(p.get('cmd') or 0) == CMD_PUSH_MESSAGES
                     for m in decoders.push_messages(p.get('payload') or b'') if m.get('from_id')]
+            revs = [r for p in pkts if on_reaction and int(p.get('cmd') or 0) == CMD_PUSH_REACTIONS
+                    for r in decoders.push_reactions(p.get('payload') or b'') if r.get('msg_id')]
         except Exception as e:
             self.log.warning(f'按 sid 拉取推送失败,这几条等补收: {e}')
             return
         for msg in msgs:
             await self._dispatch(msg, on_message)
+        for rev in revs:
+            await self._dispatch_reaction(rev, on_reaction)
 
     async def _batch_copy(self, payload: bytes, on_message):
         try:
@@ -183,6 +194,14 @@ class LarkClient:
         except Exception as e:
             self.log.error(f'消息回调异常: {e}')
 
+    async def _dispatch_reaction(self, rev, on_reaction):
+        try:
+            res = on_reaction(rev)
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception as e:
+            self.log.debug(f'表情回调异常: {e}')
+
     def _gateway_post(self, packet: P.Packet) -> bytes:
         headers = {
             'content-type': 'application/x-protobuf',
@@ -203,19 +222,25 @@ class LarkClient:
         resp.raise_for_status()
         return resp.content
 
-    def send_msg(self, text: str, chat_id: str, root_id: str=None, quote_id: str=None, markdown: bool=False, mentions=None):
+    def send_msg(self, text: str, chat_id: str, root_id: str=None, quote_id: str=None, markdown: bool=False, mentions=None, images: dict=None):
         """发文字(markdown=True 时按 markdown 发富文本;mentions 是 [{'user_id', 'name'}],正文里的「@名字」变成真正的 @)。
         返回服务端分配的消息 id;未能确认发送成功时返回 None。"""
         body = {'markdown': text} if markdown else {'text': text}
-        return self.send(chat_id, root_id=root_id, quote_id=quote_id, mentions=mentions, **body)
+        return self.send(chat_id, root_id=root_id, quote_id=quote_id, mentions=mentions, images=images, **body)
 
     def send(self, chat_id: str, *, text: str=None, markdown: str=None, mentions=None, image_key: str=None, file: dict=None,
-             root_id: str=None, quote_id: str=None):
+             root_id: str=None, quote_id: str=None, images: dict=None):
         """发一条消息,返回消息 id;没发出去返回 None。root_id 回进话题,quote_id 在主会话里引用回复。"""
+        if markdown is not None and not image_key and not file:
+            only_key = compose.is_single_image_only(markdown, mentions=mentions or (), image_meta=images)
+            if only_key:
+                image_key = only_key
+                markdown = None
         target = root_id or quote_id
         thread_chat = bool(root_id) and self.is_thread_chat(chat_id)
         req = compose.message_request(str(chat_id), text=text, markdown=markdown, mentions=mentions or (), image_key=image_key,
-                                      file=file, root_id=target, thread_chat=thread_chat, quote=bool(quote_id and not root_id))
+                                      file=file, root_id=target, thread_chat=thread_chat, quote=bool(quote_id and not root_id),
+                                      images=images)
         pkt = builders.wrap_packet(5, req, generate_long_request_id())
         try:
             content = self._gateway_post(pkt)
@@ -266,6 +291,10 @@ class LarkClient:
     def add_reaction(self, msg_id: str, reaction: str='OK'):
         """给一条消息加个表情回应(OK 是 👌)。注意:加在别人的消息上,那条消息会变成已读。"""
         self.api('reactions.PutReactionRequest', {'messageId': str(msg_id), 'reactionType': reaction})
+
+    def delete_reaction(self, msg_id: str, reaction: str='OK'):
+        """取消对一条消息的表情回应。"""
+        self.api('reactions.DeleteReactionRequest', {'messageId': str(msg_id), 'reactionType': str(reaction)})
 
     def messages_by_ids(self, msg_ids) -> list:
         """按 id 取消息(只读,不改变已读状态)。"""
@@ -335,6 +364,104 @@ class LarkClient:
             return builders.decode_user_info_response(self._gateway_post(pkt), self.auth.region.locale)
         except Exception:
             return None
+
+    def get_me_read_state(self, msg_ids) -> dict:
+        """只读查询本账号对指定消息的已读状态（绝不标已读）。返回 {msg_id: bool}。"""
+        ids = [str(m) for m in dict.fromkeys(msg_ids or ()) if m]
+        if not ids:
+            return {}
+        resp = self.api('messages.PullMessageMeReadStateRequest', {'messageIds': ids})
+        raw = (resp or {}).get('readStatus') or {}
+        return {str(k): bool(v) for k, v in raw.items()}
+
+    def get_me_reactions(self, msg_ids) -> dict:
+        """只读查询本账号对指定消息是否点过有效表情回应（绝不标已读）。返回 {msg_id: bool}。"""
+        ids = [str(m) for m in dict.fromkeys(msg_ids or ()) if m]
+        if not ids:
+            return {}
+        my_uid = str(getattr(self.auth, 'user_id', '') or '')
+        resp = self.api('reactions.PullReactionsRequest', {'messageIds': ids, 'fetchChatters': True}) or {}
+        out = {mid: False for mid in ids}
+        for st in (resp.get('selfReactionStatus') or ()):
+            mid = str(st.get('messageId') or '')
+            if mid not in out:
+                continue
+            uid = str(st.get('userId') or '')
+            if my_uid and uid and uid != my_uid:
+                continue
+            if not st.get('isCancelled'):
+                out[mid] = True
+        if my_uid:
+            for mr in (resp.get('messageReactions') or ()):
+                mid = str(mr.get('messageId') or '')
+                if mid not in out or out[mid]:
+                    continue
+                for r in (mr.get('reactions') or ()):
+                    uids = {str(u) for u in (r.get('userIds') or ())} | {str(u) for u in (r.get('chatterIds') or ())}
+                    if my_uid in uids:
+                        out[mid] = True
+                        break
+        return out
+
+    def get_reactions(self, msg_ids) -> dict:
+        """严格只读：批量查询消息的所有有效表情回应。返回 {msg_id: [{'emoji_type', 'count', 'user_ids'}]}。"""
+        ids = [str(m) for m in dict.fromkeys(msg_ids or ()) if m]
+        if not ids:
+            return {}
+        out = {mid: [] for mid in ids}
+        for i in range(0, len(ids), 50):
+            chunk = ids[i:i + 50]
+            resp = self.api('reactions.PullReactionsRequest', {'messageIds': chunk, 'fetchChatters': True}) or {}
+            for mr in (resp.get('messageReactions') or ()):
+                mid = str(mr.get('messageId') or '')
+                if not mid:
+                    continue
+                items = []
+                for r in (mr.get('reactions') or ()):
+                    emoji_type = str(r.get('type') or '')
+                    if not emoji_type:
+                        continue
+                    uids = list(dict.fromkeys(
+                        [str(u) for u in (r.get('userIds') or ()) if u]
+                        + [str(u) for u in (r.get('chatterIds') or ()) if u]
+                    ))
+                    cnt = int(r.get('count') or 0)
+                    if cnt <= 0 and not uids:
+                        continue
+                    items.append({
+                        'emoji_type': emoji_type,
+                        'count': max(cnt, len(uids)),
+                        'user_ids': uids,
+                    })
+                out[mid] = items
+        return out
+
+    def get_user_names(self, user_ids) -> dict:
+        """严格只读：按 user_id 批量查询用户显示名（带内存缓存，失败 fail-open）。"""
+        ids = [str(u) for u in dict.fromkeys(user_ids or ()) if u]
+        if not ids:
+            return {}
+        cache = getattr(self, '_chatter_names', None)
+        if cache is None:
+            cache = {}
+            self._chatter_names = cache
+        missing = [u for u in ids if u not in cache]
+        for i in range(0, len(missing), 50):
+            chunk = missing[i:i + 50]
+            try:
+                resp = self.api('chatters.PullChattersByIdsRequest', {'chatterIds': chunk}) or {}
+                chatters = resp.get('chatters') or {}
+                for uid, v in chatters.items():
+                    if not isinstance(v, dict):
+                        continue
+                    name = (v.get('name') or v.get('internationalName')
+                            or v.get('enUsName') or v.get('alias') or '').strip()
+                    if name:
+                        cache[str(uid)] = name
+            except Exception as e:
+                if hasattr(self, 'log'):
+                    self.log.debug(f'批量查询用户名失败(fail-open): {e}')
+        return {u: cache[u] for u in ids if u in cache and cache[u]}
 
     def mark_read(self, chat_id: str, max_position: int, message_ids=None) -> bool:
         data = {'chatId': str(chat_id), 'maxPosition': int(max_position)}

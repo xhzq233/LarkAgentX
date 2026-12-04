@@ -525,6 +525,31 @@ def cmd_listen(args):
         return 0
 
 
+
+def cmd_gateway(args):
+    try:
+        import uvicorn
+        from .gateway_server import create_gateway_app, default_token_path, ensure_gateway_token
+        from .web.app import is_loopback
+    except ImportError as e:
+        print(f'缺少 web 依赖,请执行: pip install -e .  ({e})', file=sys.stderr)
+        return 1
+    if not is_loopback(args.host):
+        print(f'安全限制: 传输网关只允许监听本机回环地址(127.0.0.1/::1),已拒绝 {args.host}', file=sys.stderr)
+        return 1
+    token = ensure_gateway_token(args.token, account_id=args.account)
+    app = create_gateway_app(
+        token=token,
+        account_id=args.account,
+        start_listener=not args.no_listener,
+        wait_login=not args.no_wait_login,
+    )
+    print(f'LarkAgentX Local Gateway: http://{args.host}:{args.port} (仅本机回环 + Bearer Token 鉴权, 零本地推理)', flush=True)
+    print(f'  Token 文件: {default_token_path(args.account)}', flush=True)
+    uvicorn.run(app, host=args.host, port=args.port, log_level='warning')
+    return 0
+
+
 def cmd_web(args):
     try:
         import uvicorn
@@ -645,6 +670,13 @@ def main():
     p = sub.add_parser('listen', parents=[acct], help='常驻接收消息')
     p.add_argument('--agent', action='store_true', help='接本地 coding agent 自动回复')
     p.set_defaults(fn=cmd_listen)
+    p = sub.add_parser('gateway', parents=[acct], help='启动极简传输网关(仅建连收发+本机受鉴权桥接API,不跑大模型)')
+    p.add_argument('--host', default=os.environ.get('LARKX_GATEWAY_HOST', '127.0.0.1'), help='仅允许本机回环地址,默认 127.0.0.1')
+    p.add_argument('--port', type=int, default=int(os.environ.get('LARKX_GATEWAY_PORT', '8766')), help='网关端口,默认 8766')
+    p.add_argument('--token', default=None, help='鉴权令牌(默认读 LARKX_GATEWAY_TOKEN 或 ~/.larkx/gateway.token)')
+    p.add_argument('--no-listener', action='store_true', help='仅启动网关 API,不连接飞书(健康检查/测试用)')
+    p.add_argument('--no-wait-login', action='store_true', help='未登录时不轮询等待')
+    p.set_defaults(fn=cmd_gateway)
     p = sub.add_parser('web', help='启动 web 控制台(多账号管理/设置/日志)')
     p.add_argument('--host', default='127.0.0.1', help='监听地址,默认仅本机;非本机地址必须配 --token')
     p.add_argument('--port', type=int, default=8765)

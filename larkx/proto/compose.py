@@ -18,7 +18,7 @@ from .gateway import _lark_all
 from .ids import generate_request_cid
 
 TYPE_POST, TYPE_FILE, TYPE_TEXT, TYPE_IMAGE = 2, 3, 4, 5
-TEXT, PARA, AT, LINK, DOCS, UL, OL, LI, QUOTE, CODE_BLOCK = 1, 3, 5, 6, 22, 26, 27, 28, 29, 31
+TEXT, IMG, PARA, FIGURE, AT, LINK, DOCS, UL, OL, LI, QUOTE, CODE_BLOCK = 1, 2, 3, 4, 5, 6, 22, 26, 27, 28, 29, 31
 BOLD = ('fontWeight', 'bold')
 ITALIC = ('fontStyle', 'italic')
 ANCHOR_CUSTOM = 3   # AnchorProperty.Scene.CUSTOM_EDIT:自定义文字的链接
@@ -44,7 +44,26 @@ INLINE = re.compile(
     r'|\[[^\]\n]+\]\(https?://[^\s)]+\)'
     r'|https?://[^\s<>"\'　-〿＀-￯一-鿿]+)')
 MD_LINK = re.compile(r'^\[([^\]\n]+)\]\((.+)\)$')
+MD_IMAGE_TOKEN = re.compile(r'!\[([^\]\n]{0,300})\]\(([A-Za-z0-9_.\-]{1,200})\)')
 URL_TAIL = '.,;:!?\'"'
+
+
+def _is_valid_image_key(key: str, image_meta: dict = None) -> bool:
+    return bool(key and ((image_meta and key in image_meta) or key.startswith('img_')))
+
+
+def _find_valid_images(line: str, image_meta: dict = None) -> list:
+    return [m for m in MD_IMAGE_TOKEN.finditer(line or '') if _is_valid_image_key(m.group(2), image_meta)]
+
+
+def is_single_image_only(markdown: str, mentions=(), image_meta: dict = None) -> str:
+    if mentions:
+        return ''
+    stripped = (markdown or '').strip()
+    m = MD_IMAGE_TOKEN.fullmatch(stripped)
+    if m and _is_valid_image_key(m.group(2), image_meta):
+        return m.group(2)
+    return ''
 
 
 def _trim_url(url: str) -> str:
@@ -81,7 +100,7 @@ def inline_tokens(text: str, styles=()):
                 yield 'text', part[len(url):], '', styles
 
 
-def plain_markdown(markdown: str) -> str:
+def plain_markdown(markdown: str, images: dict = None) -> str:
     """markdown 去掉标记后的纯文字,存进本地消息库用。"""
     out, in_code = [], False
     for raw in (markdown or '').split('\n'):
@@ -102,6 +121,10 @@ def plain_markdown(markdown: str) -> str:
         m = OL_ITEM.match(raw)
         if m:
             line = f'{m.group(1)}. {m.group(2)}'
+        line = MD_IMAGE_TOKEN.sub(
+            lambda im: '[图片]' if _is_valid_image_key(im.group(2), images) else im.group(0),
+            line,
+        )
         out.append(''.join(f'{s}({url})' if kind == 'link' else s for kind, s, url, _ in inline_tokens(line)))
     return '\n'.join(out).strip()
 
@@ -162,6 +185,27 @@ class _RichText:
         self.rich.atIds.append(eid)
         return eid
 
+    def image(self, image_key: str, alt: str = '', width: int = 0, height: int = 0) -> str:
+        prop = self.E.ImageProperty(token=str(image_key), originKey=str(image_key))
+        if alt:
+            prop.alt = str(alt)
+        w, h = int(width or 0), int(height or 0)
+        if w > 0:
+            prop.originWidth = w
+            prop.width = w
+        if h > 0:
+            prop.originHeight = h
+            prop.height = h
+        prop.image.imageKey = str(image_key)
+        if w > 0 and h > 0:
+            attr = prop.image.images.add(type=1)
+            attr.attribute.width = w
+            attr.attribute.height = h
+        img_eid = self.node(IMG, prop.SerializeToString())
+        self.rich.imageIds.append(img_eid)
+        self.inner.append('[图片]')
+        return self.node(FIGURE, b'', children=[img_eid])
+
     def inline(self, line, base_styles=()):
         """一行文字的行内元素 id 列表。"""
         ids = []
@@ -202,11 +246,17 @@ def _outside_code(markdown: str) -> str:
     return '\n'.join(out)
 
 
-def fill_markdown(rich, markdown: str, mentions=()):
+def fill_markdown(rich, markdown: str, mentions=(), images: dict = None):
     """把 markdown 填进空的 RichText,返回被 @ 到的 user_id 列表。"""
     t = _RichText(rich, mentions)
+    image_meta = images if isinstance(images, dict) else {}
     blocks, lines, i = [], (markdown or '').split('\n'), 0
-    lead = t.lead_mentions(_outside_code(markdown))
+    outside = _outside_code(markdown)
+    outside_no_imgs = MD_IMAGE_TOKEN.sub(
+        lambda m: '' if _is_valid_image_key(m.group(2), image_meta) else m.group(0),
+        outside,
+    )
+    lead = t.lead_mentions(outside_no_imgs)
     if lead:
         blocks.append(t.node(PARA, children=lead))
         t.end_block()
@@ -256,13 +306,34 @@ def fill_markdown(rich, markdown: str, mentions=()):
             prop = t.E.OLProperty(type=0, start=start) if ol else t.E.ULProperty(type=0)
             blocks.append(t.node(OL if ol else UL, prop.SerializeToString(), children=items))
             continue
+        img_matches = _find_valid_images(line, image_meta)
+        if img_matches:
+            pos = 0
+            for m in img_matches:
+                seg = line[pos:m.start()].strip()
+                if seg:
+                    blocks.append(t.node(PARA, children=t.inline(seg)))
+                    t.end_block()
+                alt, key = m.group(1), m.group(2)
+                meta = image_meta.get(key) or {}
+                blocks.append(t.image(key, alt=alt, width=meta.get('width', 0), height=meta.get('height', 0)))
+                t.end_block()
+                pos = m.end()
+            tail = line[pos:].strip()
+            if tail:
+                blocks.append(t.node(PARA, children=t.inline(tail)))
+                t.end_block()
+            i += 1
+            continue
         # 连续的普通行合成一个段落,行间换行
         children = t.inline(line)
         i += 1
         while i < len(lines):
             nxt = lines[i]
             s = nxt.strip()
-            if not s or FENCE.match(s) or HEADING.match(s) or QUOTE_LINE.match(s) or UL_ITEM.match(nxt) or OL_ITEM.match(nxt) or RULE.match(s):
+            if (not s or FENCE.match(s) or HEADING.match(s) or QUOTE_LINE.match(s)
+                    or UL_ITEM.match(nxt) or OL_ITEM.match(nxt) or RULE.match(s)
+                    or _find_valid_images(s, image_meta)):
                 break
             children.append(t.text('\n'))
             children += t.inline(s)
@@ -289,7 +360,8 @@ def fill_text(rich, text: str, mentions=()):
 
 
 def message_request(chat_id: str, *, text: str = None, markdown: str = None, mentions=(), image_key: str = None,
-                    file: dict = None, root_id: str = None, thread_chat: bool = False, quote: bool = False):
+                    file: dict = None, root_id: str = None, thread_chat: bool = False, quote: bool = False,
+                    images: dict = None):
     """生成 PutMessageRequest。回复:带 root_id。普通群里默认回进话题(isReplyInThread);quote 为真是主会话里的引用回复;
     话题群本来就在话题里,不能带 isReplyInThread(服务端会拒收)。"""
     L = _lark_all()
@@ -317,7 +389,7 @@ def message_request(chat_id: str, *, text: str = None, markdown: str = None, men
         return req
     if markdown is not None:
         req.type = TYPE_POST
-        at_ids = fill_markdown(req.content.richText, markdown, mentions)
+        at_ids = fill_markdown(req.content.richText, markdown, mentions, images=images)
     else:
         req.type = TYPE_TEXT
         at_ids = fill_text(req.content.richText, text or '', mentions)
